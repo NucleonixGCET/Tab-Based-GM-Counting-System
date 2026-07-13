@@ -313,18 +313,15 @@ void loop() {
     if (currentMillis - lastStreamTime >= 1000) {
       lastStreamTime = currentMillis;
 
-      // Read actual high voltage from sensor
-      float actualHV = readActualHV_kV();
-
       // Read cumulative pulse count in the last second and reset pulse counter
       noInterrupts();
       unsigned long countsThisSecond = pulseCount;
       pulseCount = 0;
       interrupts();
 
-      // Package data in format: "Counts,<counts>,CurHV,<kV_val>!\r\n"
-      char txBuffer[64];
-      snprintf(txBuffer, sizeof(txBuffer), "Counts,%lu,CurHV,%.3f!\r\n", countsThisSecond, actualHV);
+      // Package data in format: "#@#RADCOUNTS:XXXXX\r\n" (5-digit zero-padded count)
+      char txBuffer[32];
+      snprintf(txBuffer, sizeof(txBuffer), "#@#RADCOUNTS:%05lu\r\n", countsThisSecond);
       
       // Send data to connected device
       pTxCharacteristic->setValue((uint8_t*)txBuffer, strlen(txBuffer));

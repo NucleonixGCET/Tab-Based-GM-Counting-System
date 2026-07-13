@@ -239,13 +239,8 @@ function GMCountingScreen() {
   const [displayedCounts, setDisplayedCounts] = useState(0);
   // Frozen final results shown after execution ends
   const [finalResult, setFinalResult] = useState(null);  // null = no run yet
-  const [finalHV, setFinalHV] = useState(null);          // HV snapshot at stop
   // Snapshot shown during the 3-second gap between iterations
-  const [iterGapSnapshot, setIterGapSnapshot] = useState(null); // { count, hv } | null
-  // HV driven from inside the 1-second tick so it updates in the same render batch as count
-  const [tickLiveHV, setTickLiveHV] = useState(null);
-  // Warm-up-aware HV display: current value for first 4 secs, rolling avg after.
-  const [avgHV, setAvgHV] = useState(null);
+  const [iterGapSnapshot, setIterGapSnapshot] = useState(null); // { count } | null
   const [presetTime, setPresetTime] = useState(DEFAULT_PR_TIME);
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedTime, setElapsedTime] = useState(0);
@@ -265,7 +260,6 @@ function GMCountingScreen() {
   const isRunningRef = useRef(false);
   const acqModeRef = useRef('PRESET_TIME');  // tracks acqMode for use inside BLE callback
   const bleCpsRef = useRef(0);              // latest raw CPS from BLE (separate from CPM result)
-  const liveHVRef = useRef(null);           // always-fresh liveHV for freezing at stop
 
   const { countCallbackRef, ble } = useContext(GMContext);
 
@@ -277,7 +271,6 @@ function GMCountingScreen() {
   useEffect(() => { bleIsConnectedRef.current = ble.isConnected; }, [ble.isConnected]);
   useEffect(() => { isRunningRef.current = isRunning; }, [isRunning]);
   useEffect(() => { acqModeRef.current = acqMode; }, [acqMode]);
-  useEffect(() => { liveHVRef.current = ble.liveHV; }, [ble.liveHV]);
 
   // ── Display queue → live display & BLE timing (1 frame per second) ──────
   // We listen to ble.liveCountToken which is guaranteed to increment on every
@@ -350,19 +343,7 @@ function GMCountingScreen() {
   // ── BLE HV history: rolling average of last 4 readings ──────────────────
   // First 4 seconds: show the current received HV (no lag from averaging).
   // Once 4 values are in the buffer: switch to the rolling 4-value average.
-  useEffect(() => {
-    if (ble.liveHV == null) return;
-    const newBuf = [...hvHistoryRef.current, ble.liveHV].slice(-4);
-    hvHistoryRef.current = newBuf;
-    if (newBuf.length < 4) {
-      // Warm-up: fewer than 4 samples — show current value immediately
-      setAvgHV(ble.liveHV);
-    } else {
-      // Steady state: rolling average of last 4 readings
-      setAvgHV(Math.round(newBuf.reduce((a, b) => a + b, 0) / newBuf.length));
-    }
-  }, [ble.liveHV]);
-
+  
   // Returns the reference HV for storage:
   //   - First 4 BLE readings: returns the most recent value (no averaging lag)
   //   - After 4 readings: returns the rolling 4-value average
@@ -370,7 +351,7 @@ function GMCountingScreen() {
   const avgRefHv = () => {
     const buf = hvHistoryRef.current;
     if (!bleIsConnectedRef.current) return refHvRef.current;
-    if (buf.length === 0) return ble.liveHV ?? hv;
+    if (buf.length === 0) return hv;
     if (buf.length < 4) return buf[buf.length - 1];   // warm-up: current value
     return Math.round(buf.reduce((a, b) => a + b, 0) / buf.length); // steady: avg
   };
@@ -572,8 +553,7 @@ function GMCountingScreen() {
     const done = iterationResultsRef.current.length;
     if (done < iterations) {
       // ── Freeze the display for the 3-second gap ──────────────────────
-      const gapHv = liveHVRef.current ?? hv;
-      setIterGapSnapshot({ count: iterationCount, hv: gapHv });
+      setIterGapSnapshot({ count: iterationCount });
 
       // Prepare counters for next iteration (display stays frozen via snapshot)
       elapsedTimeRef.current = 0;
@@ -584,7 +564,6 @@ function GMCountingScreen() {
       setDisplayedCounts(0);
       displayedCountsRef.current = 0;
       hvHistoryRef.current = [];
-      setAvgHV(null);
       
       if (dHv > 0) {
         setHv((prevHv) => {
@@ -606,7 +585,7 @@ function GMCountingScreen() {
 
       if (bleIsConnectedRef.current) {
         // Wait 3 seconds (gap between iterations), then re-arm collection and
-        // send SRTC.  startCollecting() is called BEFORE sendCommand so the
+        // send SRTC. startCollecting() is called BEFORE sendCommand so the
         // gate is already open when the device starts streaming after SRTC.
         setTimeout(() => {
           setIterGapSnapshot(null); // clear freeze — new iteration begins
@@ -633,7 +612,6 @@ function GMCountingScreen() {
       displayedCountsRef.current = iterationCount;
       setDisplayedCounts(iterationCount);
       setFinalResult(iterationCount);   // show last iteration's count, consistent with per-gap display
-      setFinalHV(liveHVRef.current ?? hv);
       setCurrentIteration(0);
       setIsRunning(false);
       // Each iteration was already saved individually above; no extra DB write needed
@@ -648,11 +626,8 @@ function GMCountingScreen() {
       if (bleIsConnectedRef.current) {
         // BLE mode: timing/display/stop are fully driven by the ble.liveCountToken useEffect.
         // The interval timer here only runs as a background task to flush the frame queue
-        // (to keep it clean) and update liveHVRef.current for end-of-run snapshotting.
-        const frames = ble.flushFrames();
-        for (const f of frames) {
-          if (f.hv != null) liveHVRef.current = f.hv;
-        }
+        // (to keep it clean).
+        ble.flushFrames();
       } else {
         // Simulated mode: local ticker
         const simTick = Math.floor(COUNT_RATE + (Math.random() - 0.5) * 40);
@@ -838,13 +813,12 @@ function GMCountingScreen() {
       return;
     }
     setCounts(0); countsRef.current = 0; displayedCountsRef.current = 0; setDisplayedCounts(0);
-    setFinalResult(null); setFinalHV(null); setIterGapSnapshot(null);
+    setFinalResult(null); setIterGapSnapshot(null);
     elapsedTimeRef.current = 0; setElapsedTime(0); setRunningTotal(0);
     windowCountsRef.current = 0; windowElapsedRef.current = 0; cpmHistoryRef.current = [];
     iterationResultsRef.current = [];
     lastKnownCpsRef.current = 0; rawBleCpsRef.current = 0;
     hvHistoryRef.current = [];
-    setAvgHV(null);
     setCurrentIteration(iterations > 1 ? 1 : 0);
     programSessionRef.current = null;
     setProgSub(PROG_OFF);
@@ -854,8 +828,6 @@ function GMCountingScreen() {
     // before the BLE ATT write-response round-trip (~150 ms). The firmware
     // starts streaming immediately after receiving SRTC; opening the gate
     // first prevents the first 1-2 frames being dropped against a closed gate.
-    // The 500 ms stabilisation grace period inside startCollecting() still
-    // discards HV-settling frames, so no spurious data enters the display queue.
     if (ble.isConnected) {
       ble.clearQueue();
       ble.startCollecting();          // open gate NOW — before ATT round-trip
@@ -876,10 +848,6 @@ function GMCountingScreen() {
   const handleSTP = () => {
     if (!isRunning) return;
     clearInterval(intervalRef.current);
-    // ── Compute frozen final values BEFORE setIsRunning(false) ──────────────
-    // (isRunningRef is still true here, so BLE callbacks are still gated)
-    const hvSnapshot = liveHVRef.current ?? hv;
-    setFinalHV(hvSnapshot);
 
     if (bleIsConnectedRef.current) {
       ble.stopCollecting();
@@ -1106,17 +1074,6 @@ function GMCountingScreen() {
   const formatCounts = (n) => String(n).padStart(6, '0');
   const formatPRTime = (n) => String(n).padStart(4, '0');
   const formatHV4 = (n) => typeof n === 'number' ? String(n).padStart(4, '0') : '----';
-
-  // HV display: frozen during gap, live when running, frozen at stop.
-  // While running with BLE: use avgHV (current value for first 4 secs, then
-  // rolling 4-value average) to eliminate the initial-second lag.
-  const displayHV = isRunning
-    ? (iterGapSnapshot !== null
-        ? iterGapSnapshot.hv                              // gap: frozen HV from completed iteration
-        : (ble.isConnected
-            ? (avgHV ?? ble.liveHV ?? hv)                // BLE: warm-up aware average
-            : (tickLiveHV ?? hv)))                        // sim: tick-driven HV
-    : (finalHV !== null ? finalHV : hv);
 
   // Recall computed values
   // PRESET_TIME → sum of all iteration counts
@@ -1499,7 +1456,7 @@ function GMCountingScreen() {
                   )}
                   {/* LINE 2: HV + COUNT */}
                   <Text style={styles.lcdLine} numberOfLines={1}>
-                   {`   HV${formatHV4(displayHV)}       ${formatCounts(displayResult)}`}
+                   {`   HV${formatHV4(hv)}       ${formatCounts(displayResult)}`}
                   </Text>
                   {/* Sub-info line: mode + iteration */}
                   <View style={styles.lcdSubRow}>

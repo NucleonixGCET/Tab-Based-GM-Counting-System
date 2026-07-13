@@ -12,21 +12,25 @@
  *   TX char  : 6E400002-B5A3-F393-E0A9-E50E24DCCA9E  (phone → device)
  *   RX char  : 6E400003-B5A3-F393-E0A9-E50E24DCCA9E  (device → phone, monitored)
  *
- * ── Frame model (mirrors Serial Bluetooth Monitor behaviour) ──────
+ * ── Wire protocol (actual device output) ──────────────────────────
  *
- *  The firmware transmits 2 frames every 2 seconds.  Each frame represents
- *  exactly 1 second of detector data:
+ *  The firmware transmits one frame per second:
  *
  *    "Counts,<n>,CurHV,<kV>!\r\n"
  *
- *  BLE MTU batching may cause the two frames to arrive in a single
- *  notification, or occasionally 3-4 frames may be batched together.
+ *  e.g.  "Counts,23,CurHV,0.401!\r\n"
+ *
+ *  Only the radiation count (n) is extracted; the HV field is discarded.
+ *  '!' is the true frame terminator; '\r\n' is an optional inter-frame
+ *  separator that may arrive split across BLE MTU packets.
+ *
+ *  BLE MTU batching may cause multiple frames to arrive in a single
+ *  notification, or a frame may be split mid-transmission across packets.
  *
  *  Strategy (zero-delay, event-driven):
  *    1. Gate all incoming frames behind collectingRef — only frames that
  *       arrive AFTER startCollecting() (i.e. after SRTC is sent) are
- *       accepted.  This discards HV-settling frames emitted between
- *       STHV and SRTC, eliminating voltage-spike readings.
+ *       accepted.
  *    2. Every accepted frame is pushed individually into a FIFO display
  *       queue (displayQueueRef).
  *    3. _startDrain() is called SYNCHRONOUSLY from the notification callback
@@ -78,7 +82,6 @@ const initialState = {
   status         : BLE_STATUS.IDLE,
   connectedDevice: null,
   liveCount      : null,
-  liveHV         : null,
   liveCountToken : 0,
   errorMessage   : null,
   isScanning     : false,
@@ -95,7 +98,6 @@ function reducer(state, action) {
     case 'LIVE_COUNT': return {
       ...state,
       liveCount     : action.payload.count,
-      liveHV        : action.payload.hv ?? state.liveHV,
       liveCountToken: (state.liveCountToken ?? 0) + 1,
     };
     case 'SCANNING': return {
@@ -136,45 +138,96 @@ function decodeCharValue(base64Value) {
 }
 
 /**
- * parseFrames(rawText)
+ * createBleStreamBuffer()
  *
- * Extracts all complete "Counts,N,CurHV,F!" messages from a raw string.
- * Returns an array of { count: number, hv: number|null } objects.
+ * Factory that returns a stateful, regex-relaxed Stream Buffer / Accumulator object.
+ * Designed to maximize data throughput by dropping unneeded High Voltage (CurHV)
+ * metrics and isolating only the radiation count values.
  *
- * HV conversion:
- *   - Value < 10  → device sent kV  (e.g. 0.497) → multiply × 1000 → Volts
- *   - Value ≥ 10  → device sent Volts directly    → round to integer
+ * ── Why a factory and not a plain function? ──────────────────────────
+ * Each call creates an isolated `_buf` closure so the buffer is never
+ * shared between connection sessions. Calling `reset()` on disconnect
+ * or before a new run guarantees a clean slate.
  *
- * HV validation: 
- *   - Hard bounds: 0-1600V (nRF52810 max rating with margin)
- *   - This function doesn't know expected HV, so adaptive validation
- *     happens in the notification callback via recentHvRef.
+ * ── Algorithm: Delimiter Tracking & Atomic Extraction (Strategy B) ───
+ *  1. Append the incoming raw BLE chunk directly into the persistent buffer.
+ *  2. Search for the next sequence terminator '!'. If not found, exit and
+ *     retain the partial segment in the buffer.
+ *  3. Once '!' is located, extract the frame substring from index 0 to the
+ *     terminator index (inclusive).
+ *  4. Slice out the processed frame from the buffer immediately to avoid lag.
+ *  5. Strip leading \r\n from the remainder of the buffer.
+ *  6. Parse the count value using a localized regex: `/Counts,?(\d+)/`
+ *     The optional comma `?` handles split boundaries where a comma might
+ *     be missing or combined across packet boundaries.
+ *  7. If a valid count is found, push it to the results list.
+ *  8. Repeat until no terminators remain.
  */
-function parseFrames(rawText) {
-  if (!rawText) return [];
-  const results = [];
-  const HV_MIN = 0;
-  const HV_MAX = 1600;
+function createBleStreamBuffer() {
+  let _buf = '';
+  const MAX_BUF = 4096; // bytes; reset if exceeded (stream desync guard)
 
-  // Primary format: Counts,N,CurHV,F!
-  for (const m of rawText.matchAll(/Counts,(\d+),CurHV,([\d.]+)!/g)) {
-    const hvRaw   = parseFloat(m[2]);
-    const hvVolts = hvRaw >= 10 ? Math.round(hvRaw) : Math.round(hvRaw * 1000);
-    
-    // Hard bounds check only; adaptive filtering happens at notification level
-    if (hvVolts >= HV_MIN && hvVolts <= HV_MAX) {
-      results.push({ count: parseInt(m[1], 10), hv: hvVolts });
+  /**
+   * push(chunk) → [{ count: number }, ...]
+   *
+   * Appends a raw BLE chunk and returns every newly completed count.
+   * Returns [] when no complete count is ready yet.
+   */
+  function push(chunk) {
+    if (!chunk) return [];
+
+    // ── 1. Acquire & Append ────────────────────────────────────────────────
+    _buf += chunk;
+
+    // ── Safety valve ──────────────────────────────────────────────────────
+    if (_buf.length > MAX_BUF) {
+      console.warn(
+        '[BleStreamBuffer] Buffer overflow — resetting.',
+        `Discarded ${_buf.length} bytes.`,
+      );
+      _buf = '';
+      return [];
     }
+
+    const frames = [];
+
+    // ── 2. Scan & Iterate ──────────────────────────────────────────────────
+    while (true) {
+      const exclamationIdx = _buf.indexOf('!');
+      if (exclamationIdx === -1) {
+        break; // No complete frame yet; retain partial tail in the buffer
+      }
+
+      // ── 3. Atomic Extraction ─────────────────────────────────────────────
+      const frame = _buf.substring(0, exclamationIdx + 1);
+      
+      // Advance buffer past the exclamation point immediately (emission)
+      _buf = _buf.substring(exclamationIdx + 1).replace(/^[\r\n]+/, '');
+
+      // Parse the count value using localized regex supporting optional comma
+      const match = frame.match(/Counts,?(\d+)/);
+      if (match) {
+        const count = parseInt(match[1], 10);
+        if (Number.isFinite(count)) {
+          frames.push({ count });
+        }
+      }
+    }
+
+    return frames;
   }
 
-  // Legacy fallback: C?nts:N!
-  if (results.length === 0) {
-    for (const m of rawText.matchAll(/C?nts:(\d+)!/g)) {
-      results.push({ count: parseInt(m[1], 10), hv: null });
-    }
+  /** Discard all buffered state (call on disconnect or run start). */
+  function reset() {
+    _buf = '';
   }
 
-  return results;
+  /** Expose current buffer length for diagnostics. */
+  function byteLength() {
+    return _buf.length;
+  }
+
+  return { push, reset, byteLength };
 }
 
 // ── Android permission helper ───────────────────────────────────────
@@ -209,19 +262,24 @@ export function useBleDetector({ onCountReceived } = {}) {
   const writeCharUUIDRef = useRef(UART_TX_CHAR_UUID);
   const retryCountRef    = useRef(0);
 
-  // ── Incoming BLE reassembly buffer ────────────────────────────
-  // BLE packets may be fragmented; we accumulate until we see '!' terminators.
-  const bleBufferRef = useRef('');
+  // ── BLE Stream Buffer (accumulator / reassembly) ──────────────────
+  // Stateful object that accumulates raw BLE chunks across notification
+  // callbacks and emits only fully-terminated frames.  A new instance is
+  // created once per hook mount; reset() is called on disconnect / run-start
+  // to guarantee a clean slate between sessions.
+  const bleStreamBufRef = useRef(createBleStreamBuffer());
 
-  // ── Collection gate ───────────────────────────────────────────
+  // ── Collection gate ───────────────────────────────────────────────
   // When false (default), ALL incoming frames are discarded.
   // Set to true by startCollecting() which is called right after SRTC is
   // confirmed sent.  This ensures that any frames the device emits while HV
   // is settling (between STHV and SRTC) are never stored or displayed.
   const collectingRef = useRef(false);
 
-  // ── Display queue ─────────────────────────────────────────────
-  // Each element is a { count, hv } frame representing exactly 1 second of
+  const lastRunStartAtRef = useRef(0);
+
+  // ── Display queue ─────────────────────────────────────────────────
+  // Each element is a { count } frame representing exactly 1 second of
   // detector data.
   //
   // DRAIN STRATEGY — drift-free absolute-timestamp scheduler:
@@ -247,31 +305,20 @@ export function useBleDetector({ onCountReceived } = {}) {
   //
   //     Single 1Hz frames (normal case): delay ≈ 0 — no lag, no drift.
   //     Burst N frames: displayed at T, T+1s, T+2s … T+(N-1)s — smooth.
-  const displayQueueRef = useRef([]);
-  const displayDrainRef = useRef(null);     // setTimeout handle (null = idle)
-  const nextFrameTargetRef = useRef(0);    // absolute ms wall-clock target for next frame
+  const displayQueueRef    = useRef([]);
+  const displayDrainRef    = useRef(null);  // setTimeout handle (null = idle)
+  const nextFrameTargetRef = useRef(0);     // absolute ms wall-clock target for next frame
 
-  // ── frameQueueRef ─────────────────────────────────────────────
+  // ── frameQueueRef ─────────────────────────────────────────────────
   // Secondary queue used by the App.js counting loop (flushFrames / popFrame).
   const frameQueueRef = useRef([]);
 
   // (RAF gate removed — _startDrain() is called directly from the
   //  notification callback and has its own re-entrancy guard.)
 
-  // ── HV stabilization grace period ────────────────────────────────────
-  // When HV is changed, the device takes time to settle. During this time,
-  // it emits frames at intermediate or old voltages. We discard frames during
-  // a grace period after startCollecting() to ensure only stable data is collected.
-  const stabilizationEndTimeRef = useRef(0);
-
-  // ── Adaptive HV validation ────────────────────────────────────────────
-  // Track recent valid HV readings to detect and reject corrupted frames.
-  // Frames with HV values > 30V away from the median are filtered out.
-  // This prevents frame boundary corruption (970V, 930V, 10V, 80V, etc.) from
-  // polluting the data while allowing normal device drift (±10-15V).
-  const recentHvRef = useRef([]);  // sliding window of last 10 valid HV readings
-  const HV_MEDIAN_WINDOW = 10;
-  const HV_DEVIATION_THRESHOLD = 30;  // reject if > 30V from median
+  // (HV stabilization and adaptive HV validation removed — the new firmware
+  //  does not transmit voltage data.  The collection gate alone is sufficient
+  //  to guard against pre-warm frames.)
 
   // ─────────────────────────────────────────────────────────────
   // BLE Manager lifecycle
@@ -321,49 +368,12 @@ export function useBleDetector({ onCountReceived } = {}) {
       displayDrainRef.current = null;
     }
     nextFrameTargetRef.current = 0;
-    stabilizationEndTimeRef.current = 0;
-    recentHvRef.current = [];
     displayQueueRef.current = [];
     frameQueueRef.current   = [];
     collectingRef.current   = false;
-    bleBufferRef.current    = '';
+    bleStreamBufRef.current.reset();
   }
 
-  /**
-   * isHvValid(hvVolts)
-   *
-   * Adaptive HV validation using a sliding window of recent readings.
-   * - First 3 readings: always accepted (bootstrap phase)
-   * - After 3 readings: accept if within ±30V of the median
-   * - This rejects corrupted values (970V, 930V, 10V, 80V, etc.) while
-   *   allowing normal device drift (±10-15V typical).
-   */
-  function isHvValid(hvVolts) {
-    // Always accept if we don't have enough history yet
-    if (recentHvRef.current.length < 3) {
-      recentHvRef.current.push(hvVolts);
-      return true;
-    }
-
-    // Calculate median of recent readings
-    const sorted = [...recentHvRef.current].sort((a, b) => a - b);
-    const median = sorted[Math.floor(sorted.length / 2)];
-
-    // Accept if within ±30V of median
-    const isValid = Math.abs(hvVolts - median) <= HV_DEVIATION_THRESHOLD;
-
-    if (isValid) {
-      // Add to sliding window
-      recentHvRef.current.push(hvVolts);
-      if (recentHvRef.current.length > HV_MEDIAN_WINDOW) {
-        recentHvRef.current.shift();
-      }
-    } else {
-      console.warn(`[BLE] Frame rejected: HV=${hvVolts}V is >30V from median=${median}V (likely corrupted)`);
-    }
-
-    return isValid;
-  }
 
   /**
    * _drainNext() / _startDrain()
@@ -429,7 +439,7 @@ export function useBleDetector({ onCountReceived } = {}) {
 
   async function _startMonitor(device) {
     dispatch({ type: 'STATUS', payload: BLE_STATUS.DISCOVERING });
-    bleBufferRef.current = '';
+    bleStreamBufRef.current.reset();
 
     try {
       await device.discoverAllServicesAndCharacteristics();
@@ -514,90 +524,51 @@ export function useBleDetector({ onCountReceived } = {}) {
         }
 
         // ── Gate: discard everything until startCollecting() is called ──────
-        // This prevents HV-settling frames (emitted by the device between
-        // STHV and SRTC) from ever reaching the display queue or count store.
+        // This prevents frames emitted by the device before SRTC is confirmed
+        // from ever reaching the display queue or count store.
         if (!collectingRef.current) return;
 
-        // ── HV stabilization grace period ─────────────────────────────────
-        // After SRTC, the device needs time to stabilize at the new HV voltage.
-        // During the first 500ms, frames may still reflect old/intermediate voltages
-        // or arrive from the pre-warm period. Discard them to ensure only stable data.
-        const now = Date.now();
-        if (now < stabilizationEndTimeRef.current) {
-          console.log('[BLE] Discarding frame during stabilization grace period (HV settling)');
-          return;
-        }
-
-        // ── Reassemble fragmented BLE packets (delimiter-based) ──────────────
-        // BLE MTU fragmentation can split the byte stream at ANY boundary.
-        // '!' is the true frame terminator; '\r\n' that follows is optional
-        // noise that may arrive in the next notification. We split on '!' alone
-        // so no frame is ever left stranded in the buffer waiting for '\r\n'.
         const raw = decodeCharValue(characteristic?.value);
         if (!raw) return; // empty notification
 
         // ── RAW DATA LOG ──────────────────────────────────────────────────────
         console.log(`[BLE RAW] ${new Date().toISOString()} | ${JSON.stringify(raw)}`);
 
-        // ── Stream stitcher ───────────────────────────────────────────────────
-        // The device emits a continuous ASCII stream. Each frame ends with '!'
-        // (e.g. "Counts,0,CurHV,0.401!"), optionally followed by "\r\n" as an
-        // inter-frame separator. BLE MTU chunking can split the stream at ANY
-        // boundary — including between '!' and '\r\n', or mid-payload.
+        // ── BLE Stream Mechanics ──────────────────────────────────────────────
         //
-        // KEY INSIGHT: '!' is the true frame terminator. The '\r\n' that may
-        // follow is noise — it might arrive in the NEXT notification. Splitting
-        // on '!\r\n' left the last frame of every burst stuck in the buffer
-        // (its '\r\n' hadn't arrived yet), causing ~1 frame loss per burst.
+        // LAYER 1 — Firmware (nRF52810, 1 Hz):
+        //   sprintf(txBuffer, "Counts,%lu,CurHV,%.3f!\r\n", count, hv); // ~24 bytes
+        //   One BLE GATT Notification per frame.
         //
-        // Strategy — split on '!' alone:
-        //   1. Append new raw bytes to the persistent buffer.
-        //   2. Split on '!'. Each element BEFORE a '!' is a complete frame
-        //      payload (possibly prefixed with '\r\n' from the previous frame).
-        //   3. The element AFTER the final '!' is an incomplete tail — keep it.
-        //   4. Strip whitespace/\r\n from each segment and parse it.
-        //   5. Non-metric messages (e.g. "THV 400") are silently ignored.
+        // LAYER 2 — ATT fragmentation:
+        //   Default ATT_MTU = 23 → 20 usable bytes/packet.
+        //   A 24-byte frame is LL-fragmented into 2 packets.
+        //   After MTU negotiation (often 185–512 bytes), the full frame fits
+        //   in one packet.  With large MTU, two 1 Hz frames may be coalesced
+        //   into a single notification by the Android BLE stack.
         //
-        // The buffer is flushed to '' in _stopDrain() (called on disconnect,
-        // stopCollecting, and connection reset) to prevent stale data bleeding
-        // across separate measurement runs.
+        // LAYER 3 — React Native JS bridge:
+        //   react-native-ble-plx base64-encodes the raw value; decodeCharValue()
+        //   recovers the original bytes (including padding fix for boundary bytes).
+        //
+        // ── Stream Buffer / Accumulator ────────────────────────────────────────
+        //
+        //   bleStreamBufRef accumulates raw chunks across notifications and
+        //   emits ONLY fully-terminated frames.  See createBleStreamBuffer()
+        //   above for the full algorithm and edge-case documentation.
+        //
+        //   Wire stream example:
+        //   ...Counts,21,CurHV,0.529!\r\nCounts,18,CurHV,0.530!\r\nCounts,25...
+        //                              ↑─ 3-byte terminator consumed by split()
+        //
+        //   Fragment spanning two MTU packets:
+        //     push("...0.529!\r")  → no "!\r\n" yet → tail retained, [] returned
+        //     push("\nCounts,18,CurHV,0.530!\r\n") → delimiter found → [{count:21},{count:18}]
 
-        // 1. Accumulate
-        bleBufferRef.current += raw;
+        // ── Push chunk → receive complete frames ──────────────────────────────
+        const frames = bleStreamBufRef.current.push(raw);
 
-        // Safety: bound the buffer so a protocol desync can't leak memory.
-        if (bleBufferRef.current.length > 4096) {
-          console.warn('[BLE] Buffer overflow — clearing', bleBufferRef.current.length, 'bytes');
-          bleBufferRef.current = '';
-          return;
-        }
-
-        // 2. Split on '!' — the true frame terminator.
-        const segments = bleBufferRef.current.split('!');
-
-        // 3. The last element is always an incomplete tail — keep it in the buffer.
-        bleBufferRef.current = segments.pop() ?? '';
-
-        // 4. Parse every complete segment (everything before a '!').
-        const frames = [];
-        for (const seg of segments) {
-          // Strip any leading/trailing \r\n (inter-frame separators).
-          const line = seg.trim();
-
-          // 5. Ignore non-metric system messages (e.g. "THV 400", empty strings).
-          const m = line.match(/Counts,(\d+),CurHV,([\d.]+)$/);
-          if (!m) continue;
-
-          const hvRaw   = parseFloat(m[2]);
-          const hvVolts = hvRaw >= 10 ? Math.round(hvRaw) : Math.round(hvRaw * 1000);
-
-          // Hard bounds: 0–1600 V.
-          if (hvVolts >= 0 && hvVolts <= 1600) {
-            frames.push({ count: parseInt(m[1], 10), hv: hvVolts });
-          }
-        }
-
-        if (frames.length === 0) return;
+        if (frames.length === 0) return; // fragment accumulating — nothing to do yet
 
         console.log('[BLE] Frames received:', JSON.stringify(frames));
 
@@ -609,8 +580,8 @@ export function useBleDetector({ onCountReceived } = {}) {
         }
 
         // ── DISPLAY SMOOTHING (with delays) ──────────────────────────────
-        // Push frames to display queue with 1Hz smoothing for visual consistency.
-        // This only affects React state updates, not counting logic.
+        // Push frames to the display queue with 1 Hz smoothing for React state.
+        // This only affects visual updates, not the counting logic.
         for (const frame of frames) {
           displayQueueRef.current.push(frame);
         }
@@ -770,23 +741,22 @@ export function useBleDetector({ onCountReceived } = {}) {
   /**
    * startCollecting()
    *
-   * Opens the collection gate.  Must be called immediately after the SRTC
-   * command is confirmed sent to the device.  Any frames that arrived during
-   * the HV-settling window (after STHV, before SRTC) are silently discarded
-   * by the gate check inside the notification callback.
-   *
-   * The reassembly buffer is cleared so partial data from the pre-warm period
-   * cannot bleed into the first real frame.
-   *
-   * A 500ms stabilization grace period is started to discard frames that
-   * arrive during HV settling, ensuring only stable detector data is queued.
+   * Opens the collection gate immediately. Call this before sending SRTC so
+   * the first streaming frame is not dropped while the BLE write-response is
+   * still in flight. The stream buffer is reset so any pre-warm partial
+   * fragment cannot bleed into the first real frame.
    */
   const startCollecting = useCallback(() => {
-    bleBufferRef.current  = ''; // discard any pre-warm partial data
+    // Reset the stream buffer so no partial fragment from the previous run
+    // can bleed into the new one.  The split-on-delimiter algorithm inside
+    // createBleStreamBuffer guarantees the first real frame is always cleanly
+    // extracted — no runArmedRef workaround needed.
+    bleStreamBufRef.current.reset();
+
     collectingRef.current = true;
-    // Start 500ms grace period to let HV stabilize before accepting frames
-    stabilizationEndTimeRef.current = Date.now() + 500;
-    console.log('[BLE] startCollecting: gate OPEN — frames will now be queued (after 500ms stabilization)');
+    lastRunStartAtRef.current = Date.now();
+
+    console.log('[BLE] startCollecting: gate OPEN — stream buffer reset, frames will now be queued');
   }, []);
 
   /**
@@ -798,7 +768,6 @@ export function useBleDetector({ onCountReceived } = {}) {
    */
   const stopCollecting = useCallback(() => {
     collectingRef.current = false;
-    stabilizationEndTimeRef.current = 0; // reset grace period
     console.log('[BLE] stopCollecting: gate CLOSED — incoming frames discarded');
   }, []);
 
@@ -816,8 +785,6 @@ export function useBleDetector({ onCountReceived } = {}) {
       displayDrainRef.current = null;
     }
     nextFrameTargetRef.current = 0;
-    stabilizationEndTimeRef.current = 0;
-    recentHvRef.current = [];
     displayQueueRef.current = [];
     frameQueueRef.current   = [];
     console.log('[BLE] clearQueue: display and frame queues flushed');
@@ -838,7 +805,6 @@ export function useBleDetector({ onCountReceived } = {}) {
     status          : state.status,
     connectedDevice : state.connectedDevice,
     liveCount       : state.liveCount,
-    liveHV          : state.liveHV,
     liveCountToken  : state.liveCountToken,
     errorMessage    : state.errorMessage,
     isScanning      : state.isScanning,
