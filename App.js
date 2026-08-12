@@ -205,6 +205,10 @@ function GMCountingScreen() {
 
 
   const nextSerialNoRef = useRef(1);
+  // Set-local serial number: resets to 0 when user starts a new measurement set.
+  // increments by 1 on each START press within the current set.
+  const setSnRef = useRef(0);
+  const [setSerialNo, setSetSerialNo] = useState(0);
   const dbRef = useRef(null);
   const flashTimeoutRef = useRef(null);
   const rearPanelConfigRef = useRef({
@@ -608,13 +612,30 @@ function GMCountingScreen() {
         }, 3000);
       }
     } else {
-      // All iterations finished — freeze display on the last iteration's count (not grand total)
+      // Measurement complete — freeze display on the final count
       displayedCountsRef.current = iterationCount;
       setDisplayedCounts(iterationCount);
       setFinalResult(iterationCount);   // show last iteration's count, consistent with per-gap display
       setCurrentIteration(0);
       setIsRunning(false);
-      // Each iteration was already saved individually above; no extra DB write needed
+      // ── Apply HV STEP for the next measurement and send to device ──────────
+      // After each measurement completes, the HV is incremented by dHv and sent
+      // via STHV to the external detector. The user then presses START again to
+      // begin the next measurement (SN+1) at the stepped HV value.
+      // If dHv = 0, HV stays unchanged and no STHV is sent.
+      if (dHv > 0) {
+        setHv((prevHv) => {
+          const nextHv = Math.min(prevHv + dHv, HV_MAX);
+          if (bleIsConnectedRef.current) {
+            const cmd = `STHV ${nextHv}!`;
+            ble.sendCommand(cmd).then((ok) => {
+              if (ok) console.log(`[BLE] Post-measurement HV stepped to: ${nextHv}V`);
+              else console.warn('[BLE] Post-measurement STHV failed');
+            });
+          }
+          return nextHv;
+        });
+      }
     }
   };
 
@@ -687,18 +708,13 @@ function GMCountingScreen() {
 
     if (progSub === PROG_OFF) { beginProgrammingSession(); setProgSub(PROG_ACQ_SELECT); return; }
     if (progSub === PROG_ACQ_SELECT) {
-      if (draftAcqMode === 'CPS' || draftAcqMode === 'CPM') { setProgSub(PROG_READINGS_ADJUST); setActiveParamField(PARAM_FIELD_READINGS); }
+      if (draftAcqMode === 'CPS' || draftAcqMode === 'CPM') { setDraftHvDigits(numToDigits(hv)); setHvCursorPos(0); setProgSub(PROG_SET_HV); }
       else { setCursorPos(0); setProgSub(PROG_TIME_ADJUST); setActiveParamField(PARAM_FIELD_TIMER); }
       return;
     }
-    if (progSub === PROG_TIME_ADJUST) { setProgSub(PROG_READINGS_ADJUST); setActiveParamField(PARAM_FIELD_READINGS); return; }
-    if (progSub === PROG_READINGS_ADJUST) {
-      // CPS/CPM skip ITERATION and DHV steps — so they go straight to SET_HV then DATA_STORE
-      if (draftAcqMode === 'CPS' || draftAcqMode === 'CPM') { setDraftHvDigits(numToDigits(hv)); setHvCursorPos(0); setProgSub(PROG_SET_HV); }
-      else { setProgSub(PROG_ITERATION_ADJUST); setActiveParamField(PARAM_FIELD_ITERATIONS); }
-      return;
-    }
-    if (progSub === PROG_ITERATION_ADJUST) { setDraftHvDigits(numToDigits(hv)); setHvCursorPos(0); setProgSub(PROG_SET_HV); return; }
+    // READING step removed — TIME_ADJUST goes directly to SET_HV
+    if (progSub === PROG_TIME_ADJUST) { setDraftHvDigits(numToDigits(hv)); setHvCursorPos(0); setProgSub(PROG_SET_HV); return; }
+    // ITERATION step removed — handled internally; user only sets STEP (DHV)
     if (progSub === PROG_SET_HV) {
       const newHv = digitsToNum(draftHvDigits);
       setHv(newHv);
@@ -721,7 +737,7 @@ function GMCountingScreen() {
       return;
     }
     if (progSub === PROG_DHV_ADJUST) { setProgSub(PROG_DATA_STORE); return; }  // data subs first
-    if (progSub === PROG_DATA_STORE) { setProgSub(PROG_DATA_OUTPUT); return; }  // Export step before recall
+    if (progSub === PROG_DATA_STORE) { setProgSub(PROG_DATA_OUTPUT); return; }  // Save step before recall
     if (progSub === PROG_DATA_OUTPUT) { setRecallIndex(storedReadings.length > 0 ? storedReadings.length - 1 : -1); setRecallIterIndex(0); setProgSub(PROG_DATA_RECALL); return; }
     if (progSub === PROG_DATA_RECALL) { setProgSub(PROG_DATA_ERASE); return; }
     if (progSub === PROG_DATA_ERASE) { setProgSub(PROG_SAVE_CONFIRM); return; }  // SAVE is last
@@ -771,7 +787,6 @@ function GMCountingScreen() {
     }
     if (progSub === PROG_ACQ_SELECT) { setDraftAcqMode((m) => ACQ_MODE_ORDER[(ACQ_MODE_ORDER.indexOf(m) + 1) % ACQ_MODE_ORDER.length]); }
     else if (progSub === PROG_TIME_ADJUST) { setDraftDigits((p) => { const n = [...p]; n[cursorPos] = (n[cursorPos] + 1) % 10; return n; }); }
-    else if (progSub === PROG_ITERATION_ADJUST) { setDraftIterations((n) => Math.min(n + 1, 20)); }
     else if (progSub === PROG_DHV_ADJUST) { setDraftDHv((v) => Math.min(v + 5, 100)); }
     else if (progSub === PROG_SAVE_CONFIRM) { commitProgrammingSession(); }
   };
@@ -800,7 +815,6 @@ function GMCountingScreen() {
     }
     if (progSub === PROG_ACQ_SELECT) { setDraftAcqMode((m) => ACQ_MODE_ORDER[(ACQ_MODE_ORDER.indexOf(m) - 1 + ACQ_MODE_ORDER.length) % ACQ_MODE_ORDER.length]); }
     else if (progSub === PROG_TIME_ADJUST) { setCursorPos((p) => (p === 0 ? 3 : p - 1)); }
-    else if (progSub === PROG_ITERATION_ADJUST) { setDraftIterations((n) => Math.max(n - 1, 1)); }
     else if (progSub === PROG_DHV_ADJUST) { setDraftDHv((v) => Math.max(v - 5, 0)); }
     else if (progSub === PROG_SAVE_CONFIRM) { commitProgrammingSession(); }
   };
@@ -819,9 +833,12 @@ function GMCountingScreen() {
     iterationResultsRef.current = [];
     lastKnownCpsRef.current = 0; rawBleCpsRef.current = 0;
     hvHistoryRef.current = [];
-    setCurrentIteration(iterations > 1 ? 1 : 0);
+    setCurrentIteration(0);
     programSessionRef.current = null;
     setProgSub(PROG_OFF);
+    // Increment set-local serial number on each START press
+    setSnRef.current += 1;
+    setSetSerialNo(setSnRef.current);
     setIsRunning(true);
     // ── Send SRTC and enable frame collection ─────────────────────────────
     // startCollecting() is called BEFORE sendCommand so the gate is open
@@ -846,7 +863,12 @@ function GMCountingScreen() {
   };
 
   const handleSTP = () => {
-    if (!isRunning) return;
+    if (!isRunning) {
+      // STOP pressed while not running = "new set" signal: reset set-local serial number
+      setSnRef.current = 0;
+      setSetSerialNo(0);
+      return;
+    }
     clearInterval(intervalRef.current);
 
     if (bleIsConnectedRef.current) {
@@ -989,21 +1011,29 @@ function GMCountingScreen() {
 
     // Stash b64 and show rename modal
     exportPendingRef.current = b64;
-    const dateStr = new Date().toISOString().slice(0, 10);  // YYYY-MM-DD
-    setExportFileName(`NP_Iterations_${dateStr}`);
+    setExportFileName('');
     setExportModalVisible(true);
   };
 
   // Called when the user confirms the filename in the modal
   const doExport = async () => {
+    const rawName = exportFileName.trim();
+    const isValidFormat = /^\d{4}\.\d{5}$/.test(rawName);
+
+    if (!isValidFormat) {
+      Alert.alert(
+        'Invalid Filename Format',
+        'Filename must strictly follow the format XXXX.XXXXX (4 digits, decimal, 5 digits).\n\nExample: 1234.56789'
+      );
+      return; // Keep modal open
+    }
+
     setExportModalVisible(false);
     const b64 = exportPendingRef.current;
     if (!b64) return;
     exportPendingRef.current = null;
 
-    // Sanitise: strip illegal filesystem chars and trailing spaces
-    const safeName = (exportFileName.trim().replace(/[\\/:\*\?"<>|]/g, '_') || 'NP_Export');
-    const fileName = safeName.endsWith('.xlsx') ? safeName : `${safeName}.xlsx`;
+    const fileName = `${rawName}.xlsx`;
 
     try {
       const localUri = `${FileSystem.cacheDirectory}${fileName}`;
@@ -1111,18 +1141,17 @@ function GMCountingScreen() {
     return Math.round(hvVals.reduce((a, b) => a + b, 0) / hvVals.length);
   })() : null;
 
-  // LCD line 1: SN + PT
-  const snStr = String(Math.max(0, nextSerialNoRef.current - 1)).padStart(4, '0');
+  // Set-local serial number: SN0000 at start/reset, increments on each START press
+  const snStr = String(setSerialNo).padStart(4, '0');
   const ptStr = isRunning ? formatPRTime(remainingTime) : formatPRTime(presetTime);
 
-  // PROG sub-mode icon — full 10-step cycle (SET_HV is 5th now)
+  // PROG sub-mode icon — 9-step cycle (READING and ITERATION removed)
   const progSubIcon =
     progSub === PROG_ACQ_SELECT ? '①' : progSub === PROG_TIME_ADJUST ? '②'
-      : progSub === PROG_READINGS_ADJUST ? '③' : progSub === PROG_ITERATION_ADJUST ? '④'
-        : progSub === PROG_SET_HV ? '⑤' : progSub === PROG_DHV_ADJUST ? '⑥'
-          : progSub === PROG_DATA_STORE ? '⑦' : progSub === PROG_DATA_OUTPUT ? '⑧'
-            : progSub === PROG_DATA_RECALL ? '⑨' : progSub === PROG_DATA_ERASE ? '⑩'
-              : progSub === PROG_SAVE_CONFIRM ? '⑪' : '✓';
+      : progSub === PROG_SET_HV ? '③' : progSub === PROG_DHV_ADJUST ? '④'
+        : progSub === PROG_DATA_STORE ? '⑤' : progSub === PROG_DATA_OUTPUT ? '⑥'
+          : progSub === PROG_DATA_RECALL ? '⑦' : progSub === PROG_DATA_ERASE ? '⑧'
+            : progSub === PROG_SAVE_CONFIRM ? '⑨' : '✓';
 
   // Hint bar
   const progLabel =
@@ -1130,19 +1159,17 @@ function GMCountingScreen() {
       : flashMessage ? flashMessage
         : progSub === PROG_ACQ_SELECT ? '▲ / ▼ → Select ACQ Mode  ·  PROG → Next'
           : progSub === PROG_TIME_ADJUST ? '▲ → Increment digit  ·  ▼ → Move cursor  ·  PROG → Next'
-            : progSub === PROG_READINGS_ADJUST ? 'READINGS shows MEM count (read-only)  ·  PROG → Next'
-              : progSub === PROG_ITERATION_ADJUST ? '▲/▼ set iterations (1–9)  ·  PROG → Next'
-                : progSub === PROG_DHV_ADJUST ? '▲/▼ set delta HV step  ·  PROG → Next'
-                  : progSub === PROG_SAVE_CONFIRM ? '▲ or ▼ → SAVE  ·  PROG → Discard & Continue'
-                    : progSub === PROG_SHOW_OK ? 'Settings saved!'
-                      : progSub === PROG_DATA_STORE ? '▲ / ▼ → Toggle AUTO/MANUAL  ·  PROG → Next'
-                        : progSub === PROG_DATA_OUTPUT ? '▲ → EXPORT  ·  ▼ → Change route  ·  PROG → Skip'
-                          : progSub === PROG_DATA_RECALL ? '▲ / ▼ → Navigate experiments  ·  PROG → Next'
-                            : progSub === PROG_DATA_ERASE ? '▲ or ▼ → CONFIRM ERASE  ·  PROG → Cancel erase'
-                              : progSub === PROG_SET_HV ? `▲ +${hvStep}V  ·  ▼ -${hvStep}V  ·  STORE ⇄ ${hvStep === 30 ? 50 : 30}V step  ·  PROG → Next`
-                                : storeDataMode === STORE_MODE_MANUAL
-                                  ? 'STORE → save pending  ·  PROG → programming mode'
-                                  : 'PROG → enter programming mode';
+            : progSub === PROG_DHV_ADJUST ? '▲/▼ set HV STEP (0–100 V, 5 V steps)  ·  PROG → Next'
+              : progSub === PROG_SAVE_CONFIRM ? '▲ or ▼ → SAVE  ·  PROG → Discard & Continue'
+                : progSub === PROG_SHOW_OK ? 'Settings saved!'
+                  : progSub === PROG_DATA_STORE ? '▲ / ▼ → Toggle AUTO/MANUAL  ·  PROG → Next'
+                    : progSub === PROG_DATA_OUTPUT ? '▲ → SAVE DATA  ·  ▼ → Change route  ·  PROG → Skip'
+                      : progSub === PROG_DATA_RECALL ? '▲ / ▼ → Navigate experiments  ·  PROG → Next'
+                        : progSub === PROG_DATA_ERASE ? '▲ or ▼ → CONFIRM ERASE  ·  PROG → Cancel erase'
+                          : progSub === PROG_SET_HV ? `▲ +${hvStep}V  ·  ▼ -${hvStep}V  ·  STORE ⇄ ${hvStep === 30 ? 50 : 30}V step  ·  PROG → Next`
+                            : storeDataMode === STORE_MODE_MANUAL
+                              ? 'STORE → save pending  ·  PROG → programming mode'
+                              : 'PROG → enter programming mode  ·  STOP → new set (reset SN)';
 
   // ─── Render ───────────────────────────────────────────────────────────────
   return (
@@ -1257,11 +1284,11 @@ function GMCountingScreen() {
               </View>
             )}
 
-            {/* ══ DATA_OUTPUT (EXPORT) ══ */}
+            {/* ══ DATA_OUTPUT (SAVE DATA) ══ */}
             {!isBooting && flashMessage === '' && !isBleMenuOpen && progSub === PROG_DATA_OUTPUT && (
               <View style={styles.lcdOverlay}>
                 <View style={styles.lcdPhysRow}>
-                  <Text style={styles.lcdPhysLeft}>EXPORT?</Text>
+                  <Text style={styles.lcdPhysLeft}>SAVE?</Text>
                   <Text style={styles.lcdPhysRight}>HV     </Text>
                 </View>
                 <View style={styles.lcdPhysRow}>
@@ -1339,33 +1366,7 @@ function GMCountingScreen() {
               </View>
             )}
 
-            {/* ══ READINGS_ADJUST ══ */}
-            {!isBooting && flashMessage === '' && !isBleMenuOpen && progSub === PROG_READINGS_ADJUST && (
-              <View style={styles.lcdOverlay}>
-                <View style={styles.lcdPhysRow}>
-                  <Text style={styles.lcdPhysLeft}>READINGS</Text>
-                  <Text style={styles.lcdPhysRight}>HV     </Text>
-                </View>
-                <View style={styles.lcdPhysRow}>
-                  <Text style={styles.lcdPhysLeft}>{formatPRTime(memoryCount)}  </Text>
-                  <Text style={styles.lcdPhysRight}>{formatHV4(hv)}   </Text>
-                </View>
-              </View>
-            )}
 
-            {/* ══ ITERATION_ADJUST ══ */}
-            {!isBooting && flashMessage === '' && !isBleMenuOpen && progSub === PROG_ITERATION_ADJUST && (
-              <View style={styles.lcdOverlay}>
-                <View style={styles.lcdPhysRow}>
-                  <Text style={styles.lcdPhysLeft}>ITERATION</Text>
-                  <Text style={styles.lcdPhysRight}>HV     </Text>
-                </View>
-                <View style={styles.lcdPhysRow}>
-                  <Text style={styles.lcdPhysLeft}>{'     '}{draftIterations}</Text>
-                  <Text style={styles.lcdPhysRight}>{formatHV4(hv)}   </Text>
-                </View>
-              </View>
-            )}
 
             {/* ══ DHV_ADJUST ══ */}
             {!isBooting && flashMessage === '' && !isBleMenuOpen && progSub === PROG_DHV_ADJUST && (
@@ -1434,8 +1435,6 @@ function GMCountingScreen() {
               && !isDataSubMode
               && progSub !== PROG_SAVE_CONFIRM
               && progSub !== PROG_SHOW_OK
-              && progSub !== PROG_READINGS_ADJUST
-              && progSub !== PROG_ITERATION_ADJUST
               && progSub !== PROG_DHV_ADJUST
               && progSub !== PROG_ACQ_SELECT
               && progSub !== PROG_SET_HV
@@ -1458,12 +1457,9 @@ function GMCountingScreen() {
                   <Text style={styles.lcdLine} numberOfLines={1}>
                    {`   HV${formatHV4(hv)}       ${formatCounts(displayResult)}`}
                   </Text>
-                  {/* Sub-info line: mode + iteration */}
+                  {/* Sub-info line: mode */}
                   <View style={styles.lcdSubRow}>
                     <Text style={styles.lcdSubText}>{ACQ_LABELS[acqMode]}</Text>
-                    {currentIteration > 0 && isRunning && (
-                      <Text style={styles.lcdSubText}> · Run {currentIteration}/{iterations}</Text>
-                    )}
                   </View>
                 </View>
               )}
@@ -1526,7 +1522,7 @@ function GMCountingScreen() {
 
       </View>
 
-      {/* ── Export Rename Modal ──────────────────────────────────────────── */}
+      {/* ── Save Data Modal ──────────────────────────────────────────────── */}
       <Modal
         visible={exportModalVisible}
         transparent
@@ -1535,19 +1531,24 @@ function GMCountingScreen() {
       >
         <View style={styles.exportModalOverlay}>
           <View style={styles.exportModalCard}>
-            <Text style={styles.exportModalTitle}>Name Your Export File</Text>
-            <Text style={styles.exportModalSub}>Enter a filename (without extension):</Text>
+            <Text style={styles.exportModalTitle}>Save Data File</Text>
+            <Text style={styles.exportModalSub}>Enter filename in format  XXXX.XXXXX</Text>
             <TextInput
               style={styles.exportModalInput}
               value={exportFileName}
-              onChangeText={setExportFileName}
+              onChangeText={(t) => {
+                // Only allow digits and one decimal point, max 10 chars
+                const filtered = t.replace(/[^0-9.]/g, '').slice(0, 10);
+                setExportFileName(filtered);
+              }}
               autoFocus
               selectTextOnFocus
-              maxLength={80}
-              placeholder="NP_Iterations_YYYY-MM-DD"
+              maxLength={10}
+              placeholder="1234.56789"
               placeholderTextColor="#6a7880"
+              keyboardType="numeric"
             />
-            <Text style={styles.exportModalHint}>.xlsx will be appended automatically</Text>
+            <Text style={styles.exportModalHint}>Format: 4 digits · decimal · 5 digits  (e.g. 1234.56789)    .xlsx appended</Text>
             <View style={styles.exportModalBtns}>
               <TouchableOpacity
                 style={[styles.exportModalBtn, styles.exportModalBtnCancel]}
@@ -1559,7 +1560,7 @@ function GMCountingScreen() {
                 style={[styles.exportModalBtn, styles.exportModalBtnConfirm]}
                 onPress={doExport}
               >
-                <Text style={[styles.exportModalBtnText, { color: '#fff' }]}>Export</Text>
+                <Text style={[styles.exportModalBtnText, { color: '#fff' }]}>Save</Text>
               </TouchableOpacity>
             </View>
           </View>
