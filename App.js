@@ -198,10 +198,19 @@ function GMCountingScreen() {
   const [flashMessage, setFlashMessage] = useState('');
   const [isBleMenuOpen, setIsBleMenuOpen] = useState(false);
 
-  // ── Export rename modal ───────────────────────────────────────────────────
+  // ── Export rename modal & RECALL state ────────────────────────────────────
   const [exportModalVisible, setExportModalVisible] = useState(false);
   const [exportFileName, setExportFileName] = useState('');
   const exportPendingRef = useRef(null);  // holds the pre-built b64 + rows until user confirms name
+
+  // ── RECALL search & fixed-table state ─────────────────────────────────────
+  const [recallSearchModalVisible, setRecallSearchModalVisible] = useState(false);
+  const [recallSearchInput, setRecallSearchInput] = useState('');
+  const [recallTableModalVisible, setRecallTableModalVisible] = useState(false);
+  const [recallTableData, setRecallTableData] = useState([]);
+  const [recallTableFileName, setRecallTableFileName] = useState('');
+  const [fileNotFoundModalVisible, setFileNotFoundModalVisible] = useState(false);
+  const [fileNotFoundName, setFileNotFoundName] = useState('');
 
 
   const nextSerialNoRef = useRef(1);
@@ -393,6 +402,7 @@ function GMCountingScreen() {
         'ALTER TABLE measurements ADD COLUMN outputRoute TEXT;',
         'ALTER TABLE measurements ADD COLUMN detectorInput TEXT;',
         'ALTER TABLE measurements ADD COLUMN powerInput TEXT;',
+        'ALTER TABLE measurements ADD COLUMN fileName TEXT;',
       ];
       for (const sql of cols) { try { db.execSync(sql); } catch (_) { } }
 
@@ -554,88 +564,17 @@ function GMCountingScreen() {
       setPendingMeasurement(iterMeasurement); // overwrite pending; user stores manually
     }
 
-    const done = iterationResultsRef.current.length;
-    if (done < iterations) {
-      // ── Freeze the display for the 3-second gap ──────────────────────
-      setIterGapSnapshot({ count: iterationCount });
+    // Measurement complete — freeze display on the final count and stop running.
+    // Do NOT automatically start the next iteration. The app WAITS for the user to press START again.
+    displayedCountsRef.current = iterationCount;
+    setDisplayedCounts(iterationCount);
+    setFinalResult(iterationCount);
+    setCurrentIteration(0);
+    setIsRunning(false);
 
-      // Prepare counters for next iteration (display stays frozen via snapshot)
-      elapsedTimeRef.current = 0;
-      setElapsedTime(0);
-      setCurrentIteration(done + 1);
-      countsRef.current = 0;
-      setCounts(0);
-      setDisplayedCounts(0);
-      displayedCountsRef.current = 0;
-      hvHistoryRef.current = [];
-      
-      if (dHv > 0) {
-        setHv((prevHv) => {
-          const nextHv = Math.min(prevHv + dHv, HV_MAX);
-          if (bleIsConnectedRef.current) {
-            const cmd = `STHV ${nextHv}!`;
-            ble.sendCommand(cmd).then((ok) => {
-              if (ok) console.log(`[BLE] Iteration HV set to: ${nextHv}V`);
-              else console.warn('[BLE] Iteration HV command failed');
-            });
-          }
-          return nextHv;
-        });
-      }
-
-      // Stop collecting and clear queue for the inter-iteration gap
+    if (bleIsConnectedRef.current) {
       ble.stopCollecting();
       ble.clearQueue();
-
-      if (bleIsConnectedRef.current) {
-        // Wait 3 seconds (gap between iterations), then re-arm collection and
-        // send SRTC. startCollecting() is called BEFORE sendCommand so the
-        // gate is already open when the device starts streaming after SRTC.
-        setTimeout(() => {
-          setIterGapSnapshot(null); // clear freeze — new iteration begins
-          ble.startCollecting();    // open gate before ATT round-trip
-          ble.sendCommand('SRTC!').then((ok) => {
-            if (!ok) {
-              console.warn('[BLE] SRTC iteration command failed — closing gate');
-              ble.stopCollecting();
-            } else {
-              console.log('[BLE] SRTC sent — collecting frames for iteration', done + 1);
-            }
-            setIterationRestartToken((v) => v + 1);
-          });
-        }, 3000);
-      } else {
-        // Simulated mode: 3-second gap before next iteration
-        setTimeout(() => {
-          setIterGapSnapshot(null); // clear freeze — new iteration begins
-          setIterationRestartToken((v) => v + 1);
-        }, 3000);
-      }
-    } else {
-      // Measurement complete — freeze display on the final count
-      displayedCountsRef.current = iterationCount;
-      setDisplayedCounts(iterationCount);
-      setFinalResult(iterationCount);   // show last iteration's count, consistent with per-gap display
-      setCurrentIteration(0);
-      setIsRunning(false);
-      // ── Apply HV STEP for the next measurement and send to device ──────────
-      // After each measurement completes, the HV is incremented by dHv and sent
-      // via STHV to the external detector. The user then presses START again to
-      // begin the next measurement (SN+1) at the stepped HV value.
-      // If dHv = 0, HV stays unchanged and no STHV is sent.
-      if (dHv > 0) {
-        setHv((prevHv) => {
-          const nextHv = Math.min(prevHv + dHv, HV_MAX);
-          if (bleIsConnectedRef.current) {
-            const cmd = `STHV ${nextHv}!`;
-            ble.sendCommand(cmd).then((ok) => {
-              if (ok) console.log(`[BLE] Post-measurement HV stepped to: ${nextHv}V`);
-              else console.warn('[BLE] Post-measurement STHV failed');
-            });
-          }
-          return nextHv;
-        });
-      }
     }
   };
 
@@ -701,6 +640,60 @@ function GMCountingScreen() {
     return () => clearInterval(intervalRef.current);
   }, [isRunning, acqMode, presetTime, iterations, iterationRestartToken, hv, storeDataMode, outputRoute, ble.isConnected]);
 
+  // ── RECALL File Search Handler ────────────────────────────────────────────
+  const handleRecallSearch = (inputName) => {
+    const targetName = (inputName || recallSearchInput).trim();
+    if (!targetName) return;
+
+    try {
+      const db = dbRef.current;
+      if (!db) {
+        setRecallSearchModalVisible(false);
+        setFileNotFoundName(targetName);
+        setFileNotFoundModalVisible(true);
+        return;
+      }
+      const rows = db.getAllSync(
+        'SELECT * FROM measurements WHERE UPPER(fileName) = UPPER(?) ORDER BY serialNo ASC, id ASC',
+        [targetName]
+      );
+
+      if (!rows || rows.length === 0) {
+        setRecallSearchModalVisible(false);
+        setFileNotFoundName(targetName);
+        setFileNotFoundModalVisible(true);
+        return;
+      }
+
+      const formatted = rows.map((r, idx) => {
+        const iterResults = r.iterationResults ? JSON.parse(r.iterationResults) : [];
+        const countVal = (iterResults.length > 0 && typeof iterResults[0] === 'object')
+          ? iterResults[0].count
+          : r.value;
+        const hvVal = (iterResults.length > 0 && typeof iterResults[0] === 'object' && iterResults[0].setHv)
+          ? iterResults[0].setHv
+          : r.hv;
+        return {
+          serialNo: `SN${String(r.serialNo || idx + 1).padStart(4, '0')}`,
+          iter: String(r.iterations || idx + 1),
+          hv: `${String(hvVal || 0).padStart(4, '0')}V`,
+          time: String(r.presetTime || 0).padStart(4, '0'),
+          count: String(countVal || 0).padStart(6, '0'),
+        };
+      });
+
+      setRecallTableData(formatted);
+      setRecallTableFileName(targetName);
+      setRecallSearchModalVisible(false);
+      setRecallTableModalVisible(true);
+    } catch (err) {
+      console.error('Recall search error:', err);
+      setRecallSearchModalVisible(false);
+      setFileNotFoundName(targetName);
+      setFileNotFoundModalVisible(true);
+    }
+  };
+
   // ── PROG ─────────────────────────────────────────────────────────────────
   const handlePROG = () => {
     if (isRunning || bootStage !== BOOT_READY) return;
@@ -718,9 +711,6 @@ function GMCountingScreen() {
     if (progSub === PROG_SET_HV) {
       const newHv = digitsToNum(draftHvDigits);
       setHv(newHv);
-      // ── Send STHV only — device warms up HV but stays quiet (no SRTC) ──
-      // Frame collection will begin only when the user presses SRT and
-      // startCollecting() is called, eliminating HV-transition spike frames.
       if (ble.isConnected) {
         const cmd = `STHV ${newHv}!`;
         ble.sendCommand(cmd).then((ok) => {
@@ -738,7 +728,11 @@ function GMCountingScreen() {
     }
     if (progSub === PROG_DHV_ADJUST) { setProgSub(PROG_DATA_STORE); return; }  // data subs first
     if (progSub === PROG_DATA_STORE) { setProgSub(PROG_DATA_OUTPUT); return; }  // Save step before recall
-    if (progSub === PROG_DATA_OUTPUT) { setRecallIndex(storedReadings.length > 0 ? storedReadings.length - 1 : -1); setRecallIterIndex(0); setProgSub(PROG_DATA_RECALL); return; }
+    if (progSub === PROG_DATA_OUTPUT) {
+      setRecallSearchInput('');
+      setProgSub(PROG_DATA_RECALL);
+      return;
+    }
     if (progSub === PROG_DATA_RECALL) { setProgSub(PROG_DATA_ERASE); return; }
     if (progSub === PROG_DATA_ERASE) { setProgSub(PROG_SAVE_CONFIRM); return; }  // SAVE is last
     if (progSub === PROG_SAVE_CONFIRM) { discardProgrammingSession(); }            // PROG → discard & exit
@@ -765,15 +759,7 @@ function GMCountingScreen() {
     if (progSub === PROG_DATA_STORE) { setStoreDataMode((m) => m === STORE_MODE_AUTO ? STORE_MODE_MANUAL : STORE_MODE_AUTO); return; }
     if (progSub === PROG_DATA_OUTPUT) { exportIterationsToExcel(); return; }   // ▲ = export iterations to Excel
     if (progSub === PROG_DATA_RECALL) {
-      if (storedReadings.length === 0) return;
-      const _entry = storedReadings[recallIndex >= 0 ? recallIndex : 0];
-      const _iLen = _entry ? (_entry.iterationResults || []).length : 0;
-      if (_iLen > 1 && recallIterIndex < _iLen - 1) {
-        setRecallIterIndex((i) => i + 1);
-      } else {
-        setRecallIndex((i) => Math.min(i + 1, storedReadings.length - 1));
-        setRecallIterIndex(0);
-      }
+      setRecallSearchModalVisible(true);
       return;
     }
     if (progSub === PROG_DATA_ERASE) { handleEraseData(); return; }
@@ -796,16 +782,7 @@ function GMCountingScreen() {
     if (progSub === PROG_DATA_STORE) { setStoreDataMode((m) => m === STORE_MODE_AUTO ? STORE_MODE_MANUAL : STORE_MODE_AUTO); return; }
     if (progSub === PROG_DATA_OUTPUT) { setOutputRoute((r) => r === OUTPUT_ROUTE_USB ? OUTPUT_ROUTE_PRINTER : OUTPUT_ROUTE_USB); return; }  // ▼ = toggle route
     if (progSub === PROG_DATA_RECALL) {
-      if (storedReadings.length === 0) return;
-      if (recallIterIndex > 0) {
-        setRecallIterIndex((i) => i - 1);
-      } else {
-        const prevIdx = Math.max(recallIndex - 1, 0);
-        const prevEntry = storedReadings[prevIdx];
-        const prevILen = prevEntry ? (prevEntry.iterationResults || []).length : 0;
-        setRecallIndex(prevIdx);
-        setRecallIterIndex(prevILen > 1 ? prevILen - 1 : 0);
-      }
+      setRecallSearchModalVisible(true);
       return;
     }
     if (progSub === PROG_DATA_ERASE) { handleEraseData(); return; }
@@ -821,11 +798,44 @@ function GMCountingScreen() {
 
   // ── START / STOP ─────────────────────────────────────────────────────────
   const handleSRT = () => {
-    if (isRunning || bootStage !== BOOT_READY || progSub !== PROG_OFF || flashMessage) return;
+    if (isRunning || bootStage !== BOOT_READY || flashMessage) return;
+    if (progSub !== PROG_OFF && progSub !== PROG_DHV_ADJUST) return;
+
     if (!rearPanelConfigRef.current.powerConnected || !rearPanelConfigRef.current.detectorConnected) {
       Alert.alert('Rear Panel Check', 'Connect +12V adaptor power and the G.M. detector on the MHV socket.');
       return;
     }
+
+    if (progSub === PROG_DHV_ADJUST) {
+      // Automatically save/confirm programmed settings internally when START is pressed after SET STEP HV
+      setAcqMode(draftAcqMode);
+      setPresetTime(digitsToNum(draftDigits));
+      setIterations(draftIterations);
+      setDHv(draftDHv);
+      setActiveParamField(PARAM_FIELD_TIMER);
+      programSessionRef.current = null;
+      setProgSub(PROG_OFF);
+
+      // Reset set-local serial number so that starting iteration is SN0001
+      setSnRef.current = 0;
+    }
+
+    // ── Apply HV STEP on START press ─────────────────────────────────────────
+    const stepIncrement = progSub === PROG_DHV_ADJUST ? draftDHv : dHv;
+    if (stepIncrement > 0) {
+      setHv((prevHv) => {
+        const nextHv = Math.min(prevHv + stepIncrement, HV_MAX);
+        if (ble.isConnected) {
+          const cmd = `STHV ${nextHv}!`;
+          ble.sendCommand(cmd).then((ok) => {
+            if (ok) console.log(`[BLE] START HV stepped to: ${nextHv}V`);
+            else console.warn('[BLE] START STHV failed');
+          });
+        }
+        return nextHv;
+      });
+    }
+
     setCounts(0); countsRef.current = 0; displayedCountsRef.current = 0; setDisplayedCounts(0);
     setFinalResult(null); setIterGapSnapshot(null);
     elapsedTimeRef.current = 0; setElapsedTime(0); setRunningTotal(0);
@@ -1018,21 +1028,36 @@ function GMCountingScreen() {
   // Called when the user confirms the filename in the modal
   const doExport = async () => {
     const rawName = exportFileName.trim();
-    const isValidFormat = /^\d{4}\.\d{5}$/.test(rawName);
+    const isValidFormat = /^[A-Za-z0-9]{4}\.[A-Za-z0-9]{5}$/.test(rawName);
 
     if (!isValidFormat) {
       Alert.alert(
-        'Invalid Filename Format',
-        'Filename must strictly follow the format XXXX.XXXXX (4 digits, decimal, 5 digits).\n\nExample: 1234.56789'
+        'Invalid file name.',
+        'Format must be XXXX.XXXXX'
       );
-      return; // Keep modal open
+      return; // Keep modal open, stay on filename input screen
     }
 
     setExportModalVisible(false);
     const b64 = exportPendingRef.current;
-    if (!b64) return;
     exportPendingRef.current = null;
 
+    // Associate saved measurement set with exact validated filename in database
+    try {
+      if (dbRef.current) {
+        dbRef.current.runSync(
+          'UPDATE measurements SET fileName = ? WHERE fileName IS NULL OR fileName = ""',
+          [rawName]
+        );
+      }
+      setStoredReadings((prev) =>
+        prev.map((item) => ({ ...item, fileName: item.fileName || rawName }))
+      );
+    } catch (err) {
+      console.error('DB update fileName error:', err);
+    }
+
+    if (!b64) return;
     const fileName = `${rawName}.xlsx`;
 
     try {
@@ -1310,11 +1335,6 @@ function GMCountingScreen() {
                       ? String(currentRecallEntry.serialNo).padStart(4, '0')
                       : '----'}
                   </Text>
-                  <Text style={styles.lcdPhysRight}>
-                    {currentRecallEntry
-                      ? String(recallIterCount).padStart(6, '0')
-                      : ''}
-                  </Text>
                 </View>
               </View>
             )}
@@ -1537,18 +1557,17 @@ function GMCountingScreen() {
               style={styles.exportModalInput}
               value={exportFileName}
               onChangeText={(t) => {
-                // Only allow digits and one decimal point, max 10 chars
-                const filtered = t.replace(/[^0-9.]/g, '').slice(0, 10);
+                const filtered = t.replace(/[^A-Za-z0-9.]/g, '').slice(0, 10);
                 setExportFileName(filtered);
               }}
               autoFocus
               selectTextOnFocus
               maxLength={10}
-              placeholder="1234.56789"
+              placeholder="GM01.00001"
               placeholderTextColor="#6a7880"
-              keyboardType="numeric"
+              keyboardType="default"
             />
-            <Text style={styles.exportModalHint}>Format: 4 digits · decimal · 5 digits  (e.g. 1234.56789)    .xlsx appended</Text>
+            <Text style={styles.exportModalHint}>Format: XXXX.XXXXX (e.g. GM01.00001)</Text>
             <View style={styles.exportModalBtns}>
               <TouchableOpacity
                 style={[styles.exportModalBtn, styles.exportModalBtnCancel]}
@@ -1562,6 +1581,134 @@ function GMCountingScreen() {
               >
                 <Text style={[styles.exportModalBtnText, { color: '#fff' }]}>Save</Text>
               </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Recall Search Modal ──────────────────────────────────────────── */}
+      <Modal
+        visible={recallSearchModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRecallSearchModalVisible(false)}
+      >
+        <View style={styles.exportModalOverlay}>
+          <View style={styles.exportModalCard}>
+            <Text style={styles.exportModalTitle}>Recall Saved File</Text>
+            <Text style={styles.exportModalSub}>Enter filename to search  (e.g. GM01.00001)</Text>
+            <TextInput
+              style={styles.exportModalInput}
+              value={recallSearchInput}
+              onChangeText={(t) => {
+                const filtered = t.replace(/[^A-Za-z0-9.]/g, '').slice(0, 10);
+                setRecallSearchInput(filtered);
+              }}
+              autoFocus
+              selectTextOnFocus
+              maxLength={10}
+              placeholder="GM01.00001"
+              placeholderTextColor="#6a7880"
+              keyboardType="default"
+            />
+            <View style={styles.exportModalBtns}>
+              <TouchableOpacity
+                style={[styles.exportModalBtn, styles.exportModalBtnCancel]}
+                onPress={() => setRecallSearchModalVisible(false)}
+              >
+                <Text style={styles.exportModalBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.exportModalBtn, styles.exportModalBtnConfirm]}
+                onPress={() => handleRecallSearch()}
+              >
+                <Text style={[styles.exportModalBtnText, { color: '#fff' }]}>Search</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── FILE NOT FOUND Dialog Modal ─────────────────────────────────── */}
+      <Modal
+        visible={fileNotFoundModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setFileNotFoundModalVisible(false)}
+      >
+        <View style={styles.exportModalOverlay}>
+          <View style={[styles.exportModalCard, { alignItems: 'center', paddingVertical: 28 }]}>
+            <Text style={{ fontSize: 24, fontWeight: '900', color: '#ff6b6b', fontFamily: MONO, letterSpacing: 2, marginBottom: 16 }}>
+              FILE NOT FOUND
+            </Text>
+            <Text style={{ fontSize: 20, fontWeight: '900', color: '#c8e8ff', fontFamily: MONO, letterSpacing: 1, marginBottom: 24 }}>
+              {fileNotFoundName}
+            </Text>
+            <TouchableOpacity
+              style={[styles.exportModalBtn, styles.exportModalBtnConfirm, { paddingHorizontal: 36 }]}
+              onPress={() => setFileNotFoundModalVisible(false)}
+            >
+              <Text style={[styles.exportModalBtnText, { color: '#fff' }]}>OK</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── RECALL TABLE Modal (Fixed Frame & Internal Scrolling) ──────── */}
+      <Modal
+        visible={recallTableModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setRecallTableModalVisible(false)}
+      >
+        <View style={styles.exportModalOverlay}>
+          <View style={styles.recallTableCard}>
+            {/* Table Card Header */}
+            <View style={styles.recallTableHeaderRow}>
+              <View>
+                <Text style={styles.recallTableMainTitle}>RECALL DATA</Text>
+                <Text style={styles.recallTableSubTitle}>File: {recallTableFileName}</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setRecallTableModalVisible(false)}
+                style={styles.recallTableCloseBtn}
+              >
+                <Text style={styles.recallTableCloseBtnText}>✕ CLOSE</Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* Table Frame (Fixed Width & Fixed Height) */}
+            <View style={styles.recallTableFrame}>
+              {/* Fixed Header Row (Pinning S.No, HV, Time, Count) */}
+              <View style={styles.recallGridHeader}>
+                <Text style={[styles.recallGridHdrCell, { flex: 1.2 }]}>S.No</Text>
+                <Text style={[styles.recallGridHdrCell, { flex: 1.2 }]}>HV</Text>
+                <Text style={[styles.recallGridHdrCell, { flex: 1.2 }]}>Time</Text>
+                <Text style={[styles.recallGridHdrCell, { flex: 1.4 }]}>Count</Text>
+              </View>
+
+              {/* Data Rows Area (Internal Vertical Scrolling Only) */}
+              <ScrollView
+                style={styles.recallGridScrollView}
+                contentContainerStyle={{ flexGrow: 1 }}
+                showsVerticalScrollIndicator={true}
+                nestedScrollEnabled={true}
+              >
+                {recallTableData.map((row, index) => (
+                  <View
+                    key={`recall-row-${index}`}
+                    style={[
+                      styles.recallGridDataRow,
+                      index % 2 === 1 && { backgroundColor: '#16283a' },
+                    ]}
+                  >
+                    <Text style={[styles.recallGridCell, { flex: 1.2 }]}>{row.serialNo}</Text>
+                    <Text style={[styles.recallGridCell, { flex: 1.2 }]}>{row.hv}</Text>
+                    <Text style={[styles.recallGridCell, { flex: 1.2 }]}>{row.time}</Text>
+                    <Text style={[styles.recallGridCell, { flex: 1.4 }]}>{row.count}</Text>
+                  </View>
+                ))}
+              </ScrollView>
             </View>
           </View>
         </View>
@@ -2256,6 +2403,102 @@ const styles = StyleSheet.create({
     color: '#7aaccc',
     fontFamily: MONO,
     letterSpacing: 0.5,
+  },
+
+  // ── Recall Scrollable Table Styles ─────────────────────────────────────────
+  recallTableCard: {
+    backgroundColor: '#101d2c',
+    borderRadius: 10,
+    padding: 18,
+    width: '92%',
+    maxWidth: 520,
+    borderWidth: 2,
+    borderColor: '#3a6888',
+    elevation: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.5,
+    shadowRadius: 12,
+  },
+  recallTableHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+    borderBottomWidth: 1.5,
+    borderBottomColor: '#2d4a66',
+    paddingBottom: 8,
+  },
+  recallTableMainTitle: {
+    fontSize: 20,
+    fontWeight: '900',
+    color: '#c8e8ff',
+    fontFamily: MONO,
+    letterSpacing: 1.5,
+  },
+  recallTableSubTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#7aaccc',
+    fontFamily: MONO,
+    marginTop: 2,
+  },
+  recallTableCloseBtn: {
+    backgroundColor: '#2a4058',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: '#4a6a88',
+  },
+  recallTableCloseBtnText: {
+    color: '#c8e8ff',
+    fontFamily: MONO,
+    fontSize: 12,
+    fontWeight: '900',
+  },
+  recallTableFrame: {
+    width: '100%',
+    height: 260, // Fixed height for table frame
+    borderWidth: 1.5,
+    borderColor: '#3a5878',
+    borderRadius: 6,
+    overflow: 'hidden',
+    backgroundColor: '#0a1420',
+  },
+  recallGridHeader: {
+    flexDirection: 'row',
+    backgroundColor: '#1b3248',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderBottomWidth: 2,
+    borderBottomColor: '#3a5878',
+  },
+  recallGridHdrCell: {
+    fontSize: 13,
+    fontWeight: '900',
+    color: '#7ab8e8',
+    fontFamily: MONO,
+    textAlign: 'center',
+    letterSpacing: 0.5,
+  },
+  recallGridScrollView: {
+    flex: 1,
+  },
+  recallGridDataRow: {
+    flexDirection: 'row',
+    paddingVertical: 8,
+    paddingHorizontal: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1a2e42',
+    alignItems: 'center',
+  },
+  recallGridCell: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#dce8ff',
+    fontFamily: MONO,
+    textAlign: 'center',
   },
 });
 
