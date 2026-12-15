@@ -720,9 +720,22 @@ export function useBleDetector({ onCountReceived } = {}) {
     dispatch({ type: 'RESET' });
   }, [disconnect]);
 
+  const MAX_HV = 1250;
+
   const sendCommand = useCallback(async (text) => {
     const device = state.connectedDevice;
     if (!device) { console.warn('[BLE] sendCommand: no connected device'); return false; }
+
+    // Safety guard: block any STHV command if HV exceeds MAX_HV (1250 V)
+    if (text && text.startsWith('STHV ')) {
+      const parts = text.replace('STHV ', '').replace('!', '').trim();
+      const val = parseInt(parts, 10);
+      if (Number.isFinite(val) && val > MAX_HV) {
+        console.warn(`[BLE] Command blocked: STHV ${val} exceeds MAX_HV (${MAX_HV} V)`);
+        return false;
+      }
+    }
+
     try {
       const encoded = encodeBase64(text);
       await device.writeCharacteristicWithResponseForService(

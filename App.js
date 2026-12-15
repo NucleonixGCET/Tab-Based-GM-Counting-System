@@ -47,7 +47,8 @@ LogBox.ignoreLogs(['Cannot record touch move without a touch start']);
 // ─── Constants ───────────────────────────────────────────────────────────────
 const DATABASE_NAME = 'NP.db';
 const HV_MIN = 0;
-const HV_MAX = 1500;
+const MAX_HV = 1250;
+const HV_MAX = MAX_HV;
 const DEFAULT_HV = 400;
 const DEFAULT_PR_TIME = 10;
 const COUNT_RATE = 127;
@@ -710,6 +711,10 @@ function GMCountingScreen() {
     // ITERATION step removed — handled internally; user only sets STEP (DHV)
     if (progSub === PROG_SET_HV) {
       const newHv = digitsToNum(draftHvDigits);
+      if (newHv > MAX_HV) {
+        showFlashMessage('Maximum HV is 1250 V', 2000);
+        return;
+      }
       setHv(newHv);
       if (ble.isConnected) {
         const cmd = `STHV ${newHv}!`;
@@ -822,18 +827,21 @@ function GMCountingScreen() {
 
     // ── Apply HV STEP on START press ─────────────────────────────────────────
     const stepIncrement = progSub === PROG_DHV_ADJUST ? draftDHv : dHv;
+    const targetHv = hv + stepIncrement;
+    if (targetHv > MAX_HV) {
+      showFlashMessage('Maximum HV is 1250 V', 2000);
+      return;
+    }
+
     if (stepIncrement > 0) {
-      setHv((prevHv) => {
-        const nextHv = Math.min(prevHv + stepIncrement, HV_MAX);
-        if (ble.isConnected) {
-          const cmd = `STHV ${nextHv}!`;
-          ble.sendCommand(cmd).then((ok) => {
-            if (ok) console.log(`[BLE] START HV stepped to: ${nextHv}V`);
-            else console.warn('[BLE] START STHV failed');
-          });
-        }
-        return nextHv;
-      });
+      setHv(targetHv);
+      if (ble.isConnected) {
+        const cmd = `STHV ${targetHv}!`;
+        ble.sendCommand(cmd).then((ok) => {
+          if (ok) console.log(`[BLE] START HV stepped to: ${targetHv}V`);
+          else console.warn('[BLE] START STHV failed');
+        });
+      }
     }
 
     setCounts(0); countsRef.current = 0; displayedCountsRef.current = 0; setDisplayedCounts(0);
